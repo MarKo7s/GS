@@ -6,16 +6,21 @@ import cupy as cp
 from fibremodes.analytical.LG.ModesGen import LGmodes
 from fibremodes.analytical.HG.fibremodes import makeHGModes
 
+from fibremodes.solvers import DoubleClad, GradedIndex, StepIndex, RadialModeSolver, ScalarModeSolver
+
 SUPPORTED_MODES_BASIS = ['LG', 'HG', 'custom']
+SUPPORTED_MODES_SOLUTION = ['analytical', 'numerical']
+SUPPORTED_MODES_BASIS_SOLVERS = ['radial', 'scalar']
+SUPPORTED_FIBERS_TYPES = (DoubleClad, GradedIndex, StepIndex)
 COVERGENCE_METRIC = ['overlap', 'crosstalk']
 
 #TODO: Add custom mode basis support, in this scenario the user needs to handle the mode class
 class optical_setup:
     """Optical System Configuration Class.
 
-    Holds wavelength, focal lengths, SLM pixel specs, MMF parameters, and SMF
-    illumination inputs. Passed into slm_plane, k_space_plane, illumination,
-    filters, and modes.
+    Holds wavelength, focal lengths, SLM pixel specs, and SMF illumination
+    inputs. Passed into slm_plane, k_space_plane, and illumination. Fibre
+    parameters live on mode_basis_setup.
     
     Input arguments:
 
@@ -24,36 +29,97 @@ class optical_setup:
     fout (float): focal length of the output lens in mm (output: injection to the MMF)
     masksize (int): size of the mask in pixels
     slm_pixel_size (float): size of the SLM pixel in um
-    MMF_mfd (float): mode field diameter of the MMF in um
-    MMF_diameter (float): diameter of the MMF core in um
-    MMF_mode_groups (int): number of mode groups of the MMF
-    mode_basis (str): basis of the modes. Supported: 'LG', 'HG', 'custom'
     smf_in_NA (float): numerical aperture of the SMF input (used for SLM illumination calculation)
     smf_in_diameter (float): diameter of the SMF input in um (used for SLM illumination calculation)
     W0_slm (narray or None): Custom beam waist in (um). If illumination profile is provided, it will be used instead of the smf specs provided.
     pupil_um (float): pupil diameter in um before slm plane
+    include_pupil (bool): hard-crop the illumination at the pupil disk
     """
 
-    def __init__(self, wavelength, fin, fout, masksize, slm_pixel_size, MMF_mfd, MMF_diameter,
-                MMF_mode_groups, mode_basis='LG', smf_in_NA=0.1, smf_in_diameter=9, W0_slm=None,
-                pupil_um = 7.5e3, include_pupil = False):
+    def __init__(self, wavelength, fin, fout, masksize, slm_pixel_size,
+                smf_in_NA=0.1, smf_in_diameter=9, W0_slm=None,
+                pupil_um = 7.5e3, include_pupil = False, **_ignored):
         self.wavelength = wavelength
         self.fin = fin
         self.fout = fout
         self.masksize = masksize
         self.slm_pixel_size = slm_pixel_size
-        self.MMF_mfd = MMF_mfd
-        self.MMF_diameter = MMF_diameter
-        self.MMF_mode_groups = MMF_mode_groups
-        self.mode_basis = mode_basis
-        if mode_basis not in SUPPORTED_MODES_BASIS:
-            raise ValueError(f"Unsupported mode basis: {mode_basis}")
         #This is use for the illumination beam definition
         self.smf_in_NA = smf_in_NA
         self.smf_in_diameter = smf_in_diameter
         self.W0_slm = W0_slm
         self.pupil_um = pupil_um
         self.include_pupil = include_pupil
+
+class mode_basis_setup:
+    """ Mode Basis Setup Class.
+    method: str, supported: 'analytical', 'numerical'
+    if analytical:
+        type: str, supported: 'LG', 'HG', 'custom'
+    if numerical:
+        solver: str, supported: 'radial', 'scalar'
+        fiber: DoubleClad | GradedIndex | StepIndex --> User need to import from rom fibremodes.solvers import DoubleClad, GradedIndex, StepIndex
+        and pass the profile object.
+
+    """
+    def __init__(self, method: str, **kwargs):
+        self.method = method
+        if method not in SUPPORTED_MODES_SOLUTION:
+            raise ValueError(f"Unsupported mode basis solution method: {method}")
+        if method == 'analytical':
+            type = kwargs.get('basis_type') #user needs to provide type
+            if type is None:
+                raise ValueError('Type is required for analytical mode basis')
+            self.settings: _mode_basis_analytical = _mode_basis_analytical(type, **kwargs)
+        elif method == 'numerical':
+            solver = kwargs.get('solver')
+            if solver is None:
+                raise ValueError('Solver is required for numerical mode basis')
+            fiber = kwargs.get('fiber')
+            if fiber is None:
+                raise ValueError(f'Fiber is required for numerical mode basis: Call the constructor for supported fiber : {SUPPORTED_FIBERS_TYPES}')
+            self.settings: _mode_basis_numerical = _mode_basis_numerical(solver, fiber)
+
+class _mode_basis_analytical:
+    def __init__(self, type: str, **kwargs):
+        """User need to provide MMF_mfd, MMF_mode_groups, MMF_diameter to 
+        generate the mode basis.
+        """
+        self.type = type
+        if type not in SUPPORTED_MODES_BASIS:
+            raise ValueError(f"Unsupported mode basis type: {type}")
+        # For analytical solution user need to have had provided
+        self.MMF_mfd = kwargs.get('MMF_mfd')
+        self.MMF_mode_groups = kwargs.get('MMF_mode_groups')
+        self.MMF_diameter = kwargs.get('MMF_diameter')
+        self.mode_basis = self.type
+
+        if self.mode_basis == 'custom':
+            if self.MMF_diameter is None:
+                raise ValueError('MMF_diameter is required for custom mode basis')
+            return 
+
+        # No need for the rest if custom
+        if self.MMF_mfd is None:
+            raise ValueError('MMF_mfd is required for analytical mode basis')
+        if self.MMF_mode_groups is None:
+            raise ValueError('MMF_mode_groups is required for analytical mode basis')
+        if self.MMF_diameter is None:
+            raise ValueError('MMF_diameter is required for analytical mode basis')
+
+class _mode_basis_numerical:
+    def __init__(self, solver: str, fiber: DoubleClad | GradedIndex | StepIndex):
+        self.solver = solver
+        if solver not in SUPPORTED_MODES_BASIS_SOLVERS:
+            raise ValueError(f"Unsupported mode basis solver: {solver}")
+        self.fiber = fiber
+        if not isinstance(fiber, SUPPORTED_FIBERS_TYPES):
+            raise ValueError(f"Unsupported fiber type: {type(fiber)}")
+        self.fiber_type = type(fiber).__name__
+
+        #From the fibre profile the only necessary parameter is the core or most outter core so the GS can get the filtering window
+        self.MMF_diameter = self.fiber.boundary_radii()[-1] * 2 * 1e6 #convert to um from meters
+        self.mode_basis = None
 
 
 class GS_mask_setup:
@@ -65,7 +131,8 @@ class GS_mask_setup:
 
     def __init__(self, num_masks = None, convergence_metric = 'overlap', goal_value = 0.99, 
                     convergence_check_interval = 1, 
-                    min_coupling_SNR_dB = 20, # Ratio between target field and remaining power in the region of interest.
+                    min_core_coupling_SNR_dB = 20, # Ratio between coupled power and uncontrolled power in the core.
+                    min_annulus_coupling_SNR_dB = 15, # Ratio between coupled power and power in the allowed disk.
                     downscale=1, upsample=0, MAX_iterations=300,  minium_efficiency=0.1,
                     filtering:bool = False,
                     filtering_factor=2, filtering_mask_radius_factor=4):
@@ -80,7 +147,8 @@ class GS_mask_setup:
         self.upsample = upsample
         self.MAX_iterations = MAX_iterations
         self.minium_efficiency = minium_efficiency
-        self.min_coupling_SNR_dB = min_coupling_SNR_dB
+        self.min_core_coupling_SNR_dB = min_core_coupling_SNR_dB
+        self.min_annulus_coupling_SNR_dB = min_annulus_coupling_SNR_dB
         self.filtering = filtering
         self.filtering_factor = filtering_factor # Streght to supress high frequencies
         self.filtering_mask_radius_factor = filtering_mask_radius_factor # This is a safety guard in function of the fibre core radius
@@ -241,46 +309,85 @@ class modes:
     For instance when the mode basis comes from a non-analytical solution.
     """
 
-    def __init__(self, opticalsetup: optical_setup, slmplane: slm_plane, kspaceplane: k_space_plane):
-        basis = opticalsetup.mode_basis
+    def __init__(self, mmfSetup: mode_basis_setup, slmplane: slm_plane, kspaceplane: k_space_plane):
+        basis = mmfSetup.settings.mode_basis
+        method = mmfSetup.method
+
         self._basis = basis
         self._modes_SLM = None
-        if basis == 'LG':
-            LGmodesObject = LGmodes(opticalsetup.MMF_mfd, opticalsetup.MMF_mode_groups, slmplane.SLM_PLANE_N, kspaceplane.px_kspace, 
-            generateModes = True, wholeSet = True, engine='GPU', multicore=True) #object]
-            self.index= LGmodesObject.index
-            self.piramid_scheme = self._calculate_piramid_indexing(self.index)
-            self.modes_array_all = LGmodesObject.LGmodesArray__ # Full modes piramid
-            self.modes_array = LGmodesObject.LGmodesArray  # Half modes piramid
-            self.total_modes_in_the_basis =  opticalsetup.MMF_mode_groups*( opticalsetup.MMF_mode_groups+1)//2
 
-            #delete the mode object to free gpu memory
-            del LGmodesObject
-            cp.get_default_memory_pool().free_all_blocks()
+        self.index= None
+        self.piramid_scheme = None #This means that the mode index matches the piramid index (so it is complete)
+        self.modes_array_all = None
+        self.modes_array = None
+        self.total_modes_in_the_basis =  None
 
-        elif basis == 'HG':
-            #makeHGmodes expect the beam waist in pixels, not in um
-            w0_px = (opticalsetup.MMF_mfd / 2) / kspaceplane.px_kspace
-            HGmodes = makeHGModes(slmplane.SLM_PLANE_N, w0_px, opticalsetup.MMF_mode_groups)
-            self.index= None
-            self.piramid_scheme = None #This means that the mode index matches the piramid index (so it is complete)
-            self.modes_array_all = HGmodes
-            self.modes_array = None
-            self.total_modes_in_the_basis =  opticalsetup.MMF_mode_groups*( opticalsetup.MMF_mode_groups+1)//2
+        #Generate basis if analytical
+        if method == 'analytical':
+            if basis == 'LG':
+                LGmodesObject = LGmodes(mmfSetup.settings.MMF_mfd, mmfSetup.settings.MMF_mode_groups, slmplane.SLM_PLANE_N, kspaceplane.px_kspace, 
+                generateModes = True, wholeSet = True, engine='GPU', multicore=True) #object]
+                self.index= LGmodesObject.index
+                self.piramid_scheme = self._calculate_piramid_indexing(self.index)
+                self.modes_array_all = LGmodesObject.LGmodesArray__ # Full modes piramid
+                self.modes_array = LGmodesObject.LGmodesArray  # Half modes piramid
+                self.total_modes_in_the_basis =  mmfSetup.settings.MMF_mode_groups*( mmfSetup.settings.MMF_mode_groups+1)//2
 
-        elif basis == 'custom':
-            self.index = None
-            self.piramid_scheme = None
-            self.modes_array_all = None
-            self.modes_array = None
-            self.total_modes_in_the_basis = None
-            print('Custom mode basis selected, the user needs to handle the mode class. Use the set_mode_basis method to set the mode basis.')
+                #delete the mode object to free gpu memory
+                del LGmodesObject
+                cp.get_default_memory_pool().free_all_blocks()
 
-        else:
-            raise ValueError(f"Unsupported mode basis: {basis}")
+            elif basis == 'HG':
+                #makeHGmodes expect the beam waist in pixels, not in um
+                w0_px = (mmfSetup.settings.MMF_mfd / 2) / kspaceplane.px_kspace
+                HGmodes = makeHGModes(slmplane.SLM_PLANE_N, w0_px, mmfSetup.settings.MMF_mode_groups)
+                self.modes_array_all = HGmodes
+                self.total_modes_in_the_basis =  mmfSetup.settings.MMF_mode_groups*( mmfSetup.settings.MMF_mode_groups+1)//2
+
+            elif basis == 'custom':
+
+                print('Custom mode basis selected, the user needs to handle the mode class. Use the set_mode_basis method to set the mode basis.')
+
+            else:
+                raise ValueError(f"Unsupported mode basis: {basis}")
+        #!Here we will solve waveequation with autosampling so it used minimum samples, then we will resample the modes to the fibreplane
+        elif method == 'numerical':
+            print('Numerical mode basis selected')
+            solver = mmfSetup.settings.solver
+            N = slmplane.SLM_PLANE_N
+            wav = mmfSetup.settings.fiber.wavelength
+            #! Radial works in 1D, then resample to 2D
+            print(f'solver: {solver}')
+            if solver == 'radial':
+                r, nr = mmfSetup.settings.fiber.index_1d()
+                solver = RadialModeSolver(r, nr, wavelength = wav)
+                solver.calculate_modes() #this run the solver
+                #now resample to a 2D grid using the real physical properties
+                _ = solver.calculate_2d_modes(N = N, pixel_pitch = kspaceplane.px_kspace * 1e-6) 
+                self.modes_array_all = solver.modes_2D() #returns the array
+            #! Scalar works in 2D, we resample to the physical properties
+            elif solver == 'scalar':
+                x, n = mmfSetup.settings.fiber.index_2d()
+                modes_mode_estimate = mmfSetup.settings.fiber.estimate_num_modes(wav_nm = wav * 1e9) #it needs it in nm 
+                solver = ScalarModeSolver(x, n, wavelength=wav, n_modes=modes_mode_estimate)
+                solver.calculate_modes() #this run the solver
+                
+                self.modes_array_all = solver.resample_modes(N = N, pixel_pitch = kspaceplane.px_kspace * 1e-6)
+
+            # The solvers do not scale the fields. Match LG/HG: each mode has discrete power 1.
+            self.modes_array_all = self._unitary_power(self.modes_array_all)
+            self.total_modes_in_the_basis = self.modes_array_all.shape[0]
 
     def modes_at_SLM_plane(self):
         self.modes_SLM = fftshift(ifft2(fftshift(self.modes_array_all, axes = (1,2)), axes = (1,2)), axes = (1,2))
+
+    @staticmethod
+    def _unitary_power(modes):
+        """Scale each mode so the sum of ``|field|²`` over the fibre grid is 1."""
+        modes = np.asarray(modes)
+        power = np.sum(np.abs(modes) ** 2, axis=(-2, -1), keepdims=True)
+        scale = np.sqrt(np.where(power > 0, power, 1.0))
+        return modes / scale
 
     def set_mode_basis(self, modes):
         self.modes_array_all = modes
@@ -309,22 +416,22 @@ class filters:
     Rebuild a new instance when k-space grid or fibre/filter params change.
     """
 
-    def __init__(self, slmplane: slm_plane, opticalsetup: optical_setup, kspaceplane: k_space_plane,
+    def __init__(self, slmplane: slm_plane, mmfSettings: mode_basis_setup, kspaceplane: k_space_plane,
                  filtering_mask_radius_factor=4, filtering_factor=2):
         samples = slmplane.SLM_PLANE_N
         RR = np.sqrt(kspaceplane.Xk**2 + kspaceplane.Yk**2)
         R0 = zeros((samples,samples))
         self.R0 = zeros((samples,samples))
         self.R_core = np.zeros_like(R0)
-        r_filter = filtering_mask_radius_factor * opticalsetup.MMF_diameter/2
-        r_core = opticalsetup.MMF_diameter/2
+        d_mmf = mmfSettings.settings.MMF_diameter
+        r_filter = filtering_mask_radius_factor * d_mmf/2
+        r_core = d_mmf/2
         print('Forbiden area r <',r_filter,'um')
         self.R0[RR < r_filter] = 1  
-        self.R_core[RR < r_core] = 1
-        self.kspaceplane = kspaceplane
+        self.R_core[RR < r_core] = 1     
 
-        self.gaussianFilter = self._calGaussianFilter(self.kspaceplane.Xk, RR, R0, r_filter, filtering_factor)
-        
+        self.kspaceplane = kspaceplane
+        self.gaussianFilter = self._calGaussianFilter(self.kspaceplane.Xk, RR, R0, r_filter, filtering_factor)   
 
     @staticmethod
     def _calGaussianFilter(X, RR, R0, crop, selectivity):

@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
+
+from ..config import logger_dir, logger_filename
 
 _LOGGER_NAME = "gs"
 _ready = False
 
 
 def log_dir() -> Path:
-    """Same application root as the mask libraries, under ``logger``."""
-    program_data = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
-    return Path(program_data) / "LAB" / "Algorithm" / "GS" / "logger"
+    """``%PROGRAMDATA%/LAB/algorithms/GS/logger`` from appSettings.json."""
+    return logger_dir()
 
 
 def _passed(value) -> str:
@@ -84,7 +84,18 @@ def format_properties(properties: dict) -> str:
     waist_mm = "" if waist_um is None else f"{float(waist_um) * 1e-3:g}"
     lines = [
         f"ENGINE MODE SELECTED: {properties.get('engine_mode')}",
-        f"Mode basis: {properties.get('mode_basis')}",
+        f"Method: {properties.get('method')}",
+    ]
+    basis = properties.get("mode_basis")
+    if basis is not None:
+        lines.append(f"Mode basis: {basis}")
+    solver = properties.get("solver")
+    if solver is not None:
+        lines.append(f"Solver: {solver}")
+    fiber = properties.get("fiber_type")
+    if fiber is not None:
+        lines.append(f"Fiber: {fiber}")
+    lines.extend([
         f"SLM size = {properties.get('slm_size_um')} um",
         f"Artificial SLM size = {properties.get('artificial_slm_size_um')} um",
         f"Spatial resolution {properties.get('spatial_resolution_per_um')} um-1",
@@ -100,7 +111,7 @@ def format_properties(properties: dict) -> str:
         f"Number of modes {properties.get('number_of_modes')}",
         f"MODES RANGE: {properties.get('mode_range')}",
         f"GS ready: {properties.get('gs_ready')}",
-    ]
+    ])
     lines.extend(_feasibility_lines(properties))
     return "\n".join(lines)
 
@@ -113,7 +124,7 @@ def get_logger() -> logging.Logger:
     logger.setLevel(logging.INFO)
     logger.propagate = False
     try:
-        path = log_dir() / "gs.log"
+        path = log_dir() / logger_filename()
         path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.FileHandler(path, encoding="utf-8")
     except OSError as exc:

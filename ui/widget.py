@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import time
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QTextEdit,
@@ -46,7 +47,7 @@ class GSWidget(QWidget):
     def __init__(self, engine=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("GS")
-        self.resize(QSize(1285, 1272))
+        self.resize(QSize(1172, 1360))
         self._engine = None
         self._coefs = None
         self._results_ready = False
@@ -56,6 +57,9 @@ class GSWidget(QWidget):
         self._worker = EngineWorker(self)
         self._worker.succeeded.connect(self._on_succeeded)
         self._worker.failed.connect(self._on_failed)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(200)
+        self._progress_timer.timeout.connect(self._poll_progress)
         self._build()
         if engine is not None:
             self._attach_engine(engine, has_results=looks_run(engine))
@@ -67,6 +71,8 @@ class GSWidget(QWidget):
     def _build(self):
         form_host, self._controls = build_settings_form()
         self._controls["engine_mode"].currentIndexChanged.connect(self._sync_mode_rows)
+        self._controls["mode_method"].currentIndexChanged.connect(self._sync_mode_rows)
+        self._controls["fiber_type"].currentIndexChanged.connect(self._sync_mode_rows)
         self._controls["mode_basis"].currentIndexChanged.connect(self._sync_mode_rows)
         self._controls["full_catalog"].toggled.connect(self._sync_mode_rows)
         for key in ("fin", "fout"):
@@ -93,6 +99,11 @@ class GSWidget(QWidget):
         self._load.clicked.connect(self._load_library)
         self._status = QLabel("No engine")
         self._status.setWordWrap(True)
+        self._note = QLabel("")
+        self._note.setWordWrap(True)
+        self._note.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._note.setMinimumHeight(28)
+        self._note.setStyleSheet("QLabel { border-top: 1px solid palette(mid); padding: 4px 8px; }")
 
         self._settings_box = QGroupBox("Engine settings")
         settings_layout = QVBoxLayout(self._settings_box)
@@ -113,9 +124,16 @@ class GSWidget(QWidget):
         library.addWidget(self._save)
         library.addWidget(self._load)
 
+        self._progress = QProgressBar()
+        self._progress.setTextVisible(True)
+        self._progress.setFormat("%v / %m")
+        self._progress.setFixedHeight(14)
+        self._progress.hide()
+
         self._engine_box = QGroupBox("Engine")
         engine_layout = QVBoxLayout(self._engine_box)
         engine_layout.addWidget(self._status)
+        engine_layout.addWidget(self._progress)
         engine_layout.addWidget(self._run)
         file_row = QHBoxLayout()
         file_row.addWidget(self._load_coefs)
@@ -144,9 +162,15 @@ class GSWidget(QWidget):
         plots.addWidget(self._bench)
         plots.addLayout(sketches, stretch=1)
 
-        side = QVBoxLayout()
+        configuration = QGroupBox("GS Engine Configuration")
+        side = QVBoxLayout(configuration)
         side.addWidget(self._properties, stretch=2)
         side.addLayout(plots, stretch=3)
+
+        results = QGroupBox("GS results")
+        results_layout = QVBoxLayout(results)
+        results_layout.setContentsMargins(6, 6, 6, 6)
+        results_layout.addWidget(self._summary)
 
         column = QVBoxLayout()
         column.addWidget(self._settings_box, stretch=1)
@@ -155,22 +179,41 @@ class GSWidget(QWidget):
 
         top = QHBoxLayout()
         top.addLayout(column, stretch=0)
-        top.addLayout(side, stretch=1)
+        top.addWidget(configuration, stretch=1)
 
         layout = QVBoxLayout(self)
         layout.addLayout(top, stretch=2)
-        layout.addWidget(self._summary, stretch=1)
+        layout.addWidget(results, stretch=1)
+        layout.addWidget(self._note)
         self._sync_mode_rows()
         self._sync_bench()
         self._sync_buttons()
 
     def _sync_mode_rows(self, *_args):
+        method = self._controls["mode_method"].currentData()
+        previous = getattr(self, "_mode_method", None)
+        self._mode_method = method
+        if previous == "numerical" and method == "analytical":
+            basis = self._controls["mode_basis"]
+            if basis.currentData() == "custom":
+                basis.setCurrentIndex(0)
         fields = self._controls["engine_mode"].currentData() == "fields"
         self._show_row("number_masks_row", "number_masks_label", fields)
         self._show_row("mode_range_row", "mode_range_label", not fields)
         catalog = self._controls["full_catalog"].isChecked()
         self._controls["mode_range_start"].setEnabled(not catalog)
         self._controls["mode_range_end"].setEnabled(not catalog)
+        analytical = self._controls["mode_method"].currentData() == "analytical"
+        fiber = self._controls["fiber_type"].currentData()
+        for key in ("mode_basis", "MMF_mfd", "MMF_diameter", "MMF_mode_groups"):
+            self._show_row(key, f"{key}_label", analytical)
+        for key in ("fiber_type", "solver", "core_diameter_um", "r_max_um", "n_core"):
+            self._show_row(key, f"{key}_label", not analytical)
+        double_clad = (not analytical) and fiber == "DoubleClad"
+        for key in ("clad1_diameter_um", "na_core", "na_clad1"):
+            self._show_row(key, f"{key}_label", double_clad)
+        self._show_row("na", "na_label", (not analytical) and fiber != "DoubleClad")
+        self._show_row("alpha", "alpha_label", (not analytical) and fiber == "GradedIndex")
         self._sync_buttons()
 
     def _show_row(self, row_key: str, label_key: str, visible: bool):
@@ -184,10 +227,11 @@ class GSWidget(QWidget):
         engine = self._engine
         ready = bool(engine is not None and getattr(engine, "_GS_ready", False))
         fields = self._controls["engine_mode"].currentData() == "fields"
+        analytical = self._controls["mode_method"].currentData() == "analytical"
         custom = self._controls["mode_basis"].currentData() == "custom"
         self._settings_box.setEnabled(not busy)
         self._load_coefs.setVisible(fields and engine is not None)
-        self._load_basis.setVisible(custom)
+        self._load_basis.setVisible(analytical and custom)
         self._run.setEnabled(ready and not busy and (not fields or self._coefs is not None))
         self._viewport_button.setEnabled(self._results_ready and engine is not None and not busy)
         self._save.setEnabled(engine is not None and not busy and ready)
@@ -203,7 +247,7 @@ class GSWidget(QWidget):
         if self._worker.isRunning():
             return
         self._on_ok = on_ok
-        self._status.setText(status)
+        self._note_text(status)
         self._set_busy(True)
         self._worker.submit(fn)
 
@@ -217,8 +261,9 @@ class GSWidget(QWidget):
 
     def _on_failed(self, message: str):
         self._on_ok = None
+        self._stop_progress()
         self._set_busy(False)
-        self._status.setText(message)
+        self._note_text(message)
 
     def _create_engine(self):
         settings = read_settings(self._controls)
@@ -250,6 +295,9 @@ class GSWidget(QWidget):
         else:
             self._status.setText("Custom basis required before the engine can run")
         self._sync_buttons()
+
+    def _note_text(self, text: str):
+        self._note.setText(text)
 
     def _show_properties(self, text: str):
         color = self._properties.palette().color(self._properties.foregroundRole()).name()
@@ -309,19 +357,19 @@ class GSWidget(QWidget):
         try:
             coefs = read_npz_array(path, "coefs")
         except (OSError, KeyError, ValueError) as exc:
-            self._status.setText(str(exc))
+            self._note_text(str(exc))
             return
         expected = self._engine.get_gs_properties().get("number_of_modes")
         if coefs.ndim != 2 or (expected is not None and coefs.shape[1] != int(expected)):
-            self._status.setText(f"coefs shape {coefs.shape} does not match {expected} modes")
+            self._note_text(f"coefs shape {coefs.shape} does not match {expected} modes")
             return
         self._coefs = coefs
-        self._status.setText(f"Loaded coefs {coefs.shape}")
+        self._note_text(f"Loaded coefs {coefs.shape}")
         self._sync_buttons()
 
     def _load_basis_file(self):
         if self._engine is None:
-            self._status.setText("Create the engine before loading a basis")
+            self._note_text("Create the engine before loading a basis")
             return
         path, _selected = QFileDialog.getOpenFileName(self, "Load custom basis", "", "NumPy (*.npz)")
         if not path:
@@ -329,11 +377,11 @@ class GSWidget(QWidget):
         try:
             modes = read_npz_array(path, "modes")
         except (OSError, KeyError, ValueError) as exc:
-            self._status.setText(str(exc))
+            self._note_text(str(exc))
             return
         samples = self._engine.get_gs_properties().get("image_plane_samples")
         if modes.ndim != 3 or modes.shape[1] != samples or modes.shape[2] != samples:
-            self._status.setText(f"modes shape {modes.shape} does not match {samples} x {samples}")
+            self._note_text(f"modes shape {modes.shape} does not match {samples} x {samples}")
             return
         engine = self._engine
         self._submit(lambda: engine.set_mode_basis(modes), self._on_basis, "Setting mode basis...")
@@ -346,10 +394,14 @@ class GSWidget(QWidget):
             self._results_ready = True
         self._refresh_properties()
         self._summary.set_engine(self._engine if restored else None)
-        self._status.setText("Mode basis set")
+        if getattr(self._engine, "_GS_ready", False):
+            self._status.setText("Engine ready")
+        self._note_text("Mode basis set")
         self._sync_buttons()
 
     def _run_engine(self):
+        if self._worker.isRunning():
+            return
         engine = self._engine
         coefs = None if engine.engine_mode != "fields" else self._coefs
 
@@ -358,14 +410,35 @@ class GSWidget(QWidget):
             engine.run(inpucoefs=coefs, verbose=False)
             return time.perf_counter() - started
 
+        total = int(getattr(engine, "maskcount", 0) or 0)
+        engine.mask_progress = (0, total)
+        self._progress.setMaximum(max(total, 1))
+        self._progress.setValue(0)
+        self._progress.show()
+        self._progress_timer.start()
         self._submit(_go, self._on_ran, "Running...")
 
+    def _poll_progress(self):
+        engine = self._engine
+        progress = getattr(engine, "mask_progress", None) if engine is not None else None
+        if not progress:
+            return
+        done, total = progress
+        total = max(int(total), 1)
+        self._progress.setMaximum(total)
+        self._progress.setValue(min(int(done), total))
+
+    def _stop_progress(self):
+        self._progress_timer.stop()
+        self._progress.hide()
+
     def _on_ran(self, elapsed):
+        self._stop_progress()
         self._results_ready = True
         self._summary.set_engine(self._engine)
         if self._viewport is not None:
             self._viewport.set_engine(self._engine)
-        self._status.setText(f"Run finished | time {_format_duration(elapsed)}")
+        self._note_text(f"Run finished | time {_format_duration(elapsed)}")
         self._sync_buttons()
 
     def _open_viewport(self):
@@ -385,9 +458,9 @@ class GSWidget(QWidget):
         try:
             folder = self._engine.save(label=label)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
-            self._status.setText(str(exc))
+            self._note_text(str(exc))
             return
-        self._status.setText(f"Saved {folder}")
+        self._note_text(f"Saved {folder}")
 
     def _load_library(self):
         path, _selected = QFileDialog.getOpenFileName(
@@ -403,16 +476,16 @@ class GSWidget(QWidget):
         self._coefs = None
         self._attach_engine(engine, has_results=restored)
         if restored:
-            self._status.setText("Loaded settings and masks")
+            self._note_text("Loaded settings and masks")
         elif getattr(engine, "_GS_ready", False):
-            self._status.setText("Loaded settings")
+            self._note_text("Loaded settings")
         else:
-            self._status.setText("Loaded settings. Custom basis is still required")
+            self._note_text("Loaded settings. Custom basis is still required")
 
     def closeEvent(self, event):
         if self._worker.isRunning():
             event.ignore()
-            self._status.setText("Wait for the current task to finish before closing.")
+            self._note_text("Wait for the current task to finish before closing.")
             return
         if self._viewport is not None:
             self._viewport.close()

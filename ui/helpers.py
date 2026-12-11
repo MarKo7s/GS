@@ -17,6 +17,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gs.toolbox.setup import (
+    SUPPORTED_FIBERS_TYPES,
+    SUPPORTED_MODES_BASIS,
+    SUPPORTED_MODES_BASIS_SOLVERS,
+    SUPPORTED_MODES_SOLUTION,
+)
+
 from .utils import DEFAULTS
 
 _FLOATS = (
@@ -26,10 +33,19 @@ _FLOATS = (
     ("slm_pixel_size", "SLM pixel (um)", 0.1, 100.0, 3, 0.1),
     ("MMF_mfd", "MMF MFD (um)", 0.1, 1.0e4, 3, 0.1),
     ("MMF_diameter", "MMF diameter (um)", 0.1, 1.0e4, 3, 0.1),
+    ("core_diameter_um", "Core diameter (um)", 0.1, 1.0e4, 3, 0.1),
+    ("clad1_diameter_um", "Clad 1 diameter (um)", 0.1, 1.0e4, 3, 0.1),
+    ("r_max_um", "Outer radius (um)", 0.1, 1.0e4, 3, 0.1),
+    ("n_core", "Core index", 1.0, 3.0, 5, 0.001),
+    ("na", "NA", 0.01, 1.0, 3, 0.01),
+    ("na_core", "Core NA", 0.01, 1.0, 3, 0.01),
+    ("na_clad1", "Clad 1 NA", 0.01, 1.0, 3, 0.01),
+    ("alpha", "Alpha", 0.1, 100.0, 2, 0.1),
     ("smf_in_NA", "SMF NA", 0.01, 1.0, 3, 0.01),
     ("smf_in_diameter", "SMF diameter (um)", 1.0, 100.0, 2, 0.1),
     ("goal_value", "Overlap goal", 0.0, 1.0, 3, 0.01),
-    ("min_coupling_SNR_dB", "Min coupling SNR (dB)", 0.0, 80.0, 2, 1.0),
+    ("min_core_coupling_SNR_dB", "Min core SNR (dB)", 0.0, 80.0, 2, 1.0),
+    ("min_annulus_coupling_SNR_dB", "Min annulus SNR (dB)", 0.0, 80.0, 2, 1.0),
     ("minium_efficiency", "Minimum efficiency", 0.0, 1.0, 3, 0.01),
     ("filtering_factor", "Filtering factor", 0.0, 50.0, 3, 0.1),
     ("filtering_mask_radius_factor", "Forbidden radius factor", 0.1, 50.0, 3, 0.1),
@@ -185,12 +201,22 @@ def build_settings_form() -> tuple[QWidget, dict]:
 
     outgoing = group("Output")
     _add_float(outgoing, controls, floats, "fout", "fout (mm)")
-    basis = _menu(("LG", "HG", "custom"))
-    outgoing.addRow("Mode basis", basis)
-    controls["mode_basis"] = basis
+    _add_menu(outgoing, controls, "mode_method", "Method", SUPPORTED_MODES_SOLUTION)
+    _add_menu(outgoing, controls, "mode_basis", "Mode basis", SUPPORTED_MODES_BASIS)
     _add_float(outgoing, controls, floats, "MMF_mfd", "MMF MFD (um)")
     _add_float(outgoing, controls, floats, "MMF_diameter", "MMF diameter (um)")
     _add_int(outgoing, controls, ints, "MMF_mode_groups", "Mode groups")
+    fiber_names = tuple(profile.__name__ for profile in SUPPORTED_FIBERS_TYPES)
+    _add_menu(outgoing, controls, "fiber_type", "Fibre", fiber_names)
+    _add_menu(outgoing, controls, "solver", "Solver", SUPPORTED_MODES_BASIS_SOLVERS)
+    _add_float(outgoing, controls, floats, "core_diameter_um", "Core diameter (um)")
+    _add_float(outgoing, controls, floats, "clad1_diameter_um", "Clad 1 diameter (um)")
+    _add_float(outgoing, controls, floats, "r_max_um", "Outer radius (um)")
+    _add_float(outgoing, controls, floats, "n_core", "Core index")
+    _add_float(outgoing, controls, floats, "na", "NA")
+    _add_float(outgoing, controls, floats, "na_core", "Core NA")
+    _add_float(outgoing, controls, floats, "na_clad1", "Clad 1 NA")
+    _add_float(outgoing, controls, floats, "alpha", "Alpha")
 
     slm = group("SLM")
     _add_int(slm, controls, ints, "masksize", "mask size (px)")
@@ -200,7 +226,8 @@ def build_settings_form() -> tuple[QWidget, dict]:
 
     convergence = group("Convergence")
     _add_float(convergence, controls, floats, "goal_value", "Overlap goal")
-    _add_float(convergence, controls, floats, "min_coupling_SNR_dB", "Min coupling SNR (dB)")
+    _add_float(convergence, controls, floats, "min_core_coupling_SNR_dB", "Min core SNR (dB)")
+    _add_float(convergence, controls, floats, "min_annulus_coupling_SNR_dB", "Min annulus SNR (dB)")
     _add_float(convergence, controls, floats, "minium_efficiency", "Minimum efficiency")
     _add_int(convergence, controls, ints, "MAX_iterations", "Max iterations")
 
@@ -223,6 +250,7 @@ def _add_int(form, controls, specs, key: str, label: str):
     box = _int_box(key, low, high)
     form.addRow(label, box)
     controls[key] = box
+    controls[f"{key}_label"] = form.labelForField(box)
 
 
 def _add_float(form, controls, specs, key: str, label: str):
@@ -230,12 +258,24 @@ def _add_float(form, controls, specs, key: str, label: str):
     box = _float_box(key, low, high, decimals, step)
     form.addRow(label, box)
     controls[key] = box
+    controls[f"{key}_label"] = form.labelForField(box)
+
+
+def _add_menu(form, controls, key: str, label: str, choices):
+    box = _menu(tuple(choices))
+    form.addRow(label, box)
+    controls[key] = box
+    controls[f"{key}_label"] = form.labelForField(box)
+    return box
 
 
 def read_settings(controls: dict) -> dict:
     settings = {
         "engine_mode": controls["engine_mode"].currentData(),
+        "mode_method": controls["mode_method"].currentData(),
         "mode_basis": controls["mode_basis"].currentData(),
+        "fiber_type": controls["fiber_type"].currentData(),
+        "solver": controls["solver"].currentData(),
         "full_catalog": controls["full_catalog"].isChecked(),
         "filtering": controls["filtering"].isChecked(),
     }
@@ -257,11 +297,20 @@ def read_settings(controls: dict) -> dict:
         "slm_pixel_size",
         "MMF_mfd",
         "MMF_diameter",
+        "core_diameter_um",
+        "clad1_diameter_um",
+        "r_max_um",
+        "n_core",
+        "na",
+        "na_core",
+        "na_clad1",
+        "alpha",
         "smf_in_NA",
         "smf_in_diameter",
         "W0_slm",
         "goal_value",
-        "min_coupling_SNR_dB",
+        "min_core_coupling_SNR_dB",
+        "min_annulus_coupling_SNR_dB",
         "minium_efficiency",
         "filtering_factor",
         "filtering_mask_radius_factor",
@@ -283,7 +332,10 @@ def write_settings(controls: dict, settings: dict) -> None:
 
 def _write_settings(controls: dict, settings: dict) -> None:
     _set_combo(controls["engine_mode"], settings["engine_mode"])
+    _set_combo(controls["mode_method"], settings["mode_method"])
     _set_combo(controls["mode_basis"], settings["mode_basis"])
+    _set_combo(controls["fiber_type"], settings["fiber_type"])
+    _set_combo(controls["solver"], settings["solver"])
     controls["full_catalog"].setChecked(bool(settings["full_catalog"]))
     controls["filtering"].setChecked(bool(settings["filtering"]))
     for key in (
@@ -304,11 +356,20 @@ def _write_settings(controls: dict, settings: dict) -> None:
         "slm_pixel_size",
         "MMF_mfd",
         "MMF_diameter",
+        "core_diameter_um",
+        "clad1_diameter_um",
+        "r_max_um",
+        "n_core",
+        "na",
+        "na_core",
+        "na_clad1",
+        "alpha",
         "smf_in_NA",
         "smf_in_diameter",
         "W0_slm",
         "goal_value",
-        "min_coupling_SNR_dB",
+        "min_core_coupling_SNR_dB",
+        "min_annulus_coupling_SNR_dB",
         "minium_efficiency",
         "filtering_factor",
         "filtering_mask_radius_factor",

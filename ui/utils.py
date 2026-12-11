@@ -6,16 +6,18 @@ from pathlib import Path
 
 import numpy as np
 
-from gs import GS, GS_mask_setup, load_masks, optical_setup, settings_from_json
+from fibremodes.solvers import DoubleClad, GradedIndex, StepIndex
+
+from gs import GS, GS_mask_setup, load_masks, mode_basis_setup, optical_setup, settings_from_json
 
 PASS_LABELS = {
     0: "passed",
     1: "overlap",
-    2: "SNR",
-    3: "overlap + SNR",
-    4: "gradient",
-    5: "gradient + overlap",
-    6: "gradient + SNR",
+    2: "core/basis SNR",
+    3: "overlap + core/basis",
+    4: "basis/annulus SNR",
+    5: "overlap + basis/annulus",
+    6: "both SNR",
     7: "all",
 }
 
@@ -39,8 +41,11 @@ _RESULT_ARRAYS = (
     "D_core_coefs",
     "mask_passed",
     "basis_coupling_snr",
+    "core_to_annulus_snr",
+    "annulus_to_basis_snr",
     "dumping_field",
     "core_field",
+    "annulus_field",
     "leaked_power",
 )
 
@@ -50,33 +55,42 @@ OPTICAL_KEYS = (
     "fout",
     "masksize",
     "slm_pixel_size",
-    "MMF_mfd",
-    "MMF_diameter",
-    "MMF_mode_groups",
     "smf_in_NA",
     "smf_in_diameter",
 )
 
 DEFAULTS = {
     "engine_mode": "fibremodes",
+    "mode_method": "analytical",
     "mode_basis": "LG",
+    "solver": "radial",
+    "fiber_type": "DoubleClad",
     "number_masks": 2,
     "full_catalog": True,
     "mode_range_start": 0,
     "mode_range_end": 20,
-    "wavelength": 0.6328,
+    "wavelength": 0.8435,
     "fin": 4.51,
     "fout": 18.0,
     "masksize": 512,
     "slm_pixel_size": 8.0,
-    "MMF_mfd": 34.0,
-    "MMF_diameter": 50.0,
-    "MMF_mode_groups": 10,
+    "MMF_mfd": 5.34,
+    "MMF_diameter": 23.0,
+    "MMF_mode_groups": 17,
+    "core_diameter_um": 4.0,
+    "clad1_diameter_um": 23.0,
+    "r_max_um": 23.0,
+    "n_core": 1.45841,
+    "na": 0.13,
+    "na_core": 0.13,
+    "na_clad1": 0.2,
+    "alpha": 2.0,
     "smf_in_NA": 0.1,
     "smf_in_diameter": 9.0,
     "W0_slm": 0.0,
     "goal_value": 0.99,
-    "min_coupling_SNR_dB": 20.0,
+    "min_core_coupling_SNR_dB": 20.0,
+    "min_annulus_coupling_SNR_dB": 15.0,
     "downscale": 1,
     "upsample": 0,
     "MAX_iterations": 300,
@@ -87,6 +101,121 @@ DEFAULTS = {
 }
 
 
+def _or_default(value, fallback):
+    return fallback if value is None else value
+
+
+def _na_from_index(fiber) -> float:
+    return float((fiber.n_core**2 - fiber.n_clad**2) ** 0.5)
+
+
+def _numerical_form_fields(basis) -> dict:
+    """Fibre radii are stored in metres. The form shows micrometres."""
+    fiber = basis.fiber
+    fields = {
+        "mode_method": "numerical",
+        "solver": basis.solver or DEFAULTS["solver"],
+        "fiber_type": basis.fiber_type or DEFAULTS["fiber_type"],
+        "core_diameter_um": float(fiber.core_radius) * 2e6,
+        "r_max_um": float(fiber.r_max) * 1e6,
+        "n_core": float(fiber.n_core),
+    }
+    if hasattr(fiber, "clad1_radius"):
+        fields["clad1_diameter_um"] = float(fiber.clad1_radius) * 2e6
+        if getattr(fiber, "na_core", None) is not None:
+            fields["na_core"] = float(fiber.na_core)
+        if getattr(fiber, "na_clad1", None) is not None:
+            fields["na_clad1"] = float(fiber.na_clad1)
+        return fields
+    if getattr(fiber, "n_clad", None) is not None:
+        fields["na"] = _na_from_index(fiber)
+    if hasattr(fiber, "alpha"):
+        fields["alpha"] = float(fiber.alpha)
+    return fields
+
+
+def _basis_form_fields(engine) -> dict:
+    """Form values for the mode-basis editors.
+
+    A numerical profile has no LG/HG fields. Those editors keep a numeric
+    stand-in and ``custom`` so switching back to analytical does not present
+    that fibre as an LG basis.
+    """
+    mmf = getattr(engine, "mmfSetup", None)
+    basis = getattr(mmf, "settings", None)
+    if getattr(mmf, "method", None) == "analytical" and basis is not None:
+        name = basis.mode_basis if basis.mode_basis in ("LG", "HG", "custom") else "custom"
+        return {
+            "mode_method": "analytical",
+            "mode_basis": name,
+            "MMF_mfd": _or_default(basis.MMF_mfd, DEFAULTS["MMF_mfd"]),
+            "MMF_diameter": _or_default(basis.MMF_diameter, DEFAULTS["MMF_diameter"]),
+            "MMF_mode_groups": _or_default(basis.MMF_mode_groups, DEFAULTS["MMF_mode_groups"]),
+        }
+    diameter = getattr(basis, "MMF_diameter", None)
+    fields = {
+        "mode_basis": "custom",
+        "MMF_mfd": DEFAULTS["MMF_mfd"],
+        "MMF_diameter": _or_default(diameter, DEFAULTS["MMF_diameter"]),
+        "MMF_mode_groups": DEFAULTS["MMF_mode_groups"],
+    }
+    if getattr(mmf, "method", None) == "numerical" and basis is not None and getattr(basis, "fiber", None) is not None:
+        fields.update(_numerical_form_fields(basis))
+    return fields
+
+
+def _fiber_from_settings(settings: dict):
+    """Build the fibre profile. Form lengths are micrometres; the profile uses metres."""
+    wavelength_m = float(settings["wavelength"]) * 1e-6
+    core_radius = float(settings["core_diameter_um"]) * 1e-6 / 2.0
+    r_max = float(settings["r_max_um"]) * 1e-6
+    n_core = float(settings["n_core"])
+    fiber_type = settings.get("fiber_type") or DEFAULTS["fiber_type"]
+    if fiber_type == "DoubleClad":
+        return DoubleClad(
+            core_radius=core_radius,
+            clad1_radius=float(settings["clad1_diameter_um"]) * 1e-6 / 2.0,
+            r_max=r_max,
+            n_core=n_core,
+            na_core=float(settings["na_core"]),
+            na_clad1=float(settings["na_clad1"]),
+            wavelength=wavelength_m,
+        )
+    if fiber_type == "GradedIndex":
+        return GradedIndex(
+            core_radius=core_radius,
+            r_max=r_max,
+            n_core=n_core,
+            na=float(settings["na"]),
+            alpha=float(settings["alpha"]),
+            wavelength=wavelength_m,
+        )
+    return StepIndex(
+        core_radius=core_radius,
+        r_max=r_max,
+        n_core=n_core,
+        na=float(settings["na"]),
+        wavelength=wavelength_m,
+    )
+
+
+def mode_basis_from_settings(settings: dict) -> mode_basis_setup:
+    method = settings.get("mode_method") or "analytical"
+    if method == "numerical":
+        return mode_basis_setup(
+            method="numerical",
+            solver=settings.get("solver") or DEFAULTS["solver"],
+            fiber=_fiber_from_settings(settings),
+        )
+    return mode_basis_setup(
+        method="analytical",
+        basis_type=settings["mode_basis"],
+        MMF_mfd=float(settings["MMF_mfd"]),
+        MMF_diameter=float(settings["MMF_diameter"]),
+        MMF_mode_groups=int(settings["MMF_mode_groups"]),
+    )
+
+
 def settings_from_engine(engine) -> dict:
     optical = engine.opticalsetup
     mask = engine.masksetup
@@ -95,17 +224,18 @@ def settings_from_engine(engine) -> dict:
     if number_masks is None:
         number_masks = getattr(engine, "maskcount", None) or DEFAULTS["number_masks"]
     settings = dict(DEFAULTS)
+    settings.update(_basis_form_fields(engine))
     settings.update(
         {
             "engine_mode": engine.engine_mode,
-            "mode_basis": optical.mode_basis,
             "number_masks": int(number_masks),
             "full_catalog": mode_range is None,
             "mode_range_start": DEFAULTS["mode_range_start"] if not mode_range else int(mode_range[0]),
             "mode_range_end": DEFAULTS["mode_range_end"] if not mode_range else int(mode_range[1]),
             "W0_slm": 0.0 if optical.W0_slm is None else float(optical.W0_slm) * 1e-3,
             "goal_value": float(mask.goal_value),
-            "min_coupling_SNR_dB": float(mask.min_coupling_SNR_dB),
+            "min_core_coupling_SNR_dB": float(mask.min_core_coupling_SNR_dB),
+            "min_annulus_coupling_SNR_dB": float(mask.min_annulus_coupling_SNR_dB),
             "downscale": int(mask.downscale),
             "upsample": int(mask.upsample),
             "MAX_iterations": int(mask.MAX_iterations),
@@ -136,21 +266,19 @@ def build_engine(settings: dict) -> GS:
         fout=float(settings["fout"]) * 1e3,
         masksize=int(settings["masksize"]),
         slm_pixel_size=float(settings["slm_pixel_size"]),
-        MMF_mfd=float(settings["MMF_mfd"]),
-        MMF_diameter=float(settings["MMF_diameter"]),
-        MMF_mode_groups=int(settings["MMF_mode_groups"]),
-        mode_basis=settings["mode_basis"],
         smf_in_NA=float(settings["smf_in_NA"]),
         smf_in_diameter=float(settings["smf_in_diameter"]),
         W0_slm=waist,
     )
+    mmf = mode_basis_from_settings(settings)
     fields = settings["engine_mode"] == "fields"
     mask = GS_mask_setup(
         num_masks=int(settings["number_masks"]) if fields else None,
         convergence_metric="overlap",
         goal_value=float(settings["goal_value"]),
         convergence_check_interval=1,
-        min_coupling_SNR_dB=float(settings["min_coupling_SNR_dB"]),
+        min_core_coupling_SNR_dB=float(settings["min_core_coupling_SNR_dB"]),
+        min_annulus_coupling_SNR_dB=float(settings["min_annulus_coupling_SNR_dB"]),
         downscale=int(settings["downscale"]),
         upsample=int(settings["upsample"]),
         MAX_iterations=int(settings["MAX_iterations"]),
@@ -160,11 +288,11 @@ def build_engine(settings: dict) -> GS:
         filtering_mask_radius_factor=float(settings["filtering_mask_radius_factor"]),
     )
     if fields:
-        return GS(optical, mask, engine_mode="fields", number_masks=int(settings["number_masks"]))
+        return GS(optical, mask, mmf, engine_mode="fields", number_masks=int(settings["number_masks"]))
     mode_range = None
     if not settings.get("full_catalog", True):
         mode_range = (int(settings["mode_range_start"]), int(settings["mode_range_end"]))
-    return GS(optical, mask, engine_mode="fibremodes", mode_range=mode_range)
+    return GS(optical, mask, mmf, engine_mode="fibremodes", mode_range=mode_range)
 
 
 def load_engine(path, upload_masks: bool = True):
@@ -175,8 +303,8 @@ def load_engine(path, upload_masks: bool = True):
     not in the JSON, so when masks are uploaded before the engine is ready the arrays
     wait on ``engine._pending_masks`` until ``set_mode_basis``.
     """
-    optical, mask, engine_mode, options = settings_from_json(path)
-    engine = GS(optical, mask, engine_mode, **options)
+    optical, mask, mmf, engine_mode, options = settings_from_json(path)
+    engine = GS(optical, mask, mmf, engine_mode, **options)
     if not upload_masks:
         return engine, False
     folder = Path(path)
@@ -302,9 +430,12 @@ def summary_series(engine) -> dict:
         "x": np.arange(count),
         "efficiency": _column(engine, "efficiency", count),
         "overlap": overlap,
-        "snr": _column(engine, "basis_coupling_snr", count),
+        "core_basis_snr": _column(engine, "basis_coupling_snr", count),
+        "core_annulus_snr": _column(engine, "core_to_annulus_snr", count),
+        "basis_annulus_snr": _column(engine, "annulus_to_basis_snr", count),
         "dumping_percent": _column(engine, "dumping_field", count) * 100.0,
         "core_percent": _column(engine, "core_field", count) * 100.0,
+        "annulus_percent": _column(engine, "annulus_field", count) * 100.0,
         "leak_percent": _column(engine, "leaked_power", count) * 100.0,
         "passed": _column(engine, "mask_passed", count).astype(int),
     }

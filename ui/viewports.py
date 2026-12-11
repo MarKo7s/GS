@@ -296,10 +296,44 @@ class SummaryPlots(QWidget):
         self._power.addLegend()
         self._dumping = self._power.plot(**_sample_style((255, 160, 40), "dumping %"))
         self._core = self._power.plot(**_sample_style((80, 200, 120), "core %"))
-        self._leak = self._power.plot(**_sample_style((220, 80, 80), "core leakage %"))
-        self._snr = pg.PlotCurveItem(**_sample_style((255, 220, 60), "SNR (dB)"))
+        self._annulus = self._power.plot(**_sample_style((80, 160, 255), "annulus %"))
+        self._snr = pg.PlotCurveItem(**_sample_style((255, 220, 60), "core/basis SNR"))
+        self._basis_annulus_snr = pg.PlotCurveItem(**_sample_style((200, 120, 255), "basis/annulus SNR"))
         self._power.add_right(self._snr)
-        self._power.plotItem.legend.addItem(self._snr, "SNR (dB)")
+        self._power.add_right(self._basis_annulus_snr)
+        self._power.plotItem.legend.addItem(self._snr, "core/basis SNR")
+        self._power.plotItem.legend.addItem(self._basis_annulus_snr, "basis/annulus SNR")
+        snr_pen = pg.mkPen((255, 255, 255, 170), width=1.5, style=Qt.PenStyle.DashLine)
+        self._core_snr_line = pg.InfiniteLine(angle=0, pen=snr_pen, movable=False)
+        self._annulus_snr_line = pg.InfiniteLine(angle=0, pen=snr_pen, movable=False)
+        self._core_snr_label = pg.TextItem(color=(255, 255, 255, 210), anchor=(0.5, 1.0))
+        self._annulus_snr_label = pg.TextItem(color=(255, 255, 255, 210), anchor=(0.5, 0.0))
+        for item in (self._core_snr_line, self._annulus_snr_line, self._core_snr_label, self._annulus_snr_label):
+            self._power.right.addItem(item)
+        self._power.right.disableAutoRange(axis=pg.ViewBox.YAxis)
+        self._power.right.setYRange(0.0, 40.0, padding=0.0)
+        self._show_left = True
+        self._show_right = True
+        axis_host = QWidget()
+        axis_row = QHBoxLayout(axis_host)
+        axis_row.setContentsMargins(0, 0, 0, 0)
+        self._left_box = QCheckBox("power %")
+        self._right_box = QCheckBox("SNR")
+        self._left_box.setChecked(True)
+        self._right_box.setChecked(True)
+        for box in (self._left_box, self._right_box):
+            box.setStyleSheet(
+                "QCheckBox { color: rgb(230, 230, 230); background-color: rgba(0, 0, 0, 150);"
+                " padding: 1px 4px; }"
+            )
+            axis_row.addWidget(box)
+        self._axis_proxy = QGraphicsProxyWidget()
+        self._axis_proxy.setWidget(axis_host)
+        self._axis_proxy.setZValue(1000)
+        self._axis_proxy.setParentItem(self._power.plotItem)
+        self._left_box.toggled.connect(self._toggle_left)
+        self._right_box.toggled.connect(self._toggle_right)
+        self._power.getViewBox().sigResized.connect(self._place_axis_boxes)
 
         self._plots = (self._goal, self._power)
         tabs = QTabWidget()
@@ -313,37 +347,45 @@ class SummaryPlots(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._place_failures_box()
+        self._place_axis_boxes()
 
     def set_engine(self, engine):
         series = None if engine is None else summary_series(engine)
         minimum = None
+        core_snr_min = None
+        annulus_snr_min = None
         if engine is not None and hasattr(engine, "masksetup"):
             minimum = float(engine.masksetup.minium_efficiency)
+            core_snr_min = float(engine.masksetup.min_core_coupling_SNR_dB)
+            annulus_snr_min = float(engine.masksetup.min_annulus_coupling_SNR_dB)
         self._min_efficiency = minimum
         self._clear_marks()
         self._error_legend.setVisible(self._show_failures)
-        curves = (self._efficiency, self._overlap, self._dumping, self._core, self._leak, self._snr)
+        curves = (self._efficiency, self._overlap, self._dumping, self._core, self._annulus, self._snr, self._basis_annulus_snr)
         if series is None or len(series["x"]) == 0:
             for curve in curves:
                 curve.setData([], [])
             for plot in self._plots:
                 _set_integer_x(plot, [])
             self._apply_minimum_line(None, None)
+            self._apply_snr_lines(core_snr_min, annulus_snr_min, None)
             return
         x = series["x"]
         self._efficiency.setData(x, series["efficiency"])
         self._overlap.setData(x, series["overlap"])
         self._dumping.setData(x, series["dumping_percent"])
         self._core.setData(x, series["core_percent"])
-        self._leak.setData(x, series["leak_percent"])
-        self._snr.setData(x, series["snr"])
+        self._annulus.setData(x, series["annulus_percent"])
+        self._snr.setData(x, _clip_snr(series["core_basis_snr"]))
+        self._basis_annulus_snr.setData(x, _clip_snr(series["basis_annulus_snr"]))
         for plot in self._plots:
             _set_integer_x(plot, x)
             plot.enableAutoRange(axis=pg.ViewBox.YAxis)
-        self._power.right.enableAutoRange(axis=pg.ViewBox.YAxis)
+        self._power.right.setYRange(0.0, 40.0, padding=0.0)
         self._power._sync_right()
         self._mark_failures(x, series["passed"])
         self._apply_minimum_line(series["efficiency"], series["overlap"])
+        self._apply_snr_lines(core_snr_min, annulus_snr_min, x)
 
     def _apply_minimum_line(self, efficiency, overlap):
         value = self._min_efficiency
@@ -374,6 +416,63 @@ class SummaryPlots(QWidget):
             return
         (x0, x1), _yrange = self._goal.getViewBox().viewRange()
         self._min_label.setPos(0.5 * (x0 + x1), self._min_efficiency)
+
+    def _apply_snr_lines(self, core_min, annulus_min, x):
+        self._place_snr_line(
+            self._core_snr_line,
+            self._core_snr_label,
+            core_min,
+            "min basis to core coupling snr",
+            x,
+        )
+        self._place_snr_line(
+            self._annulus_snr_line,
+            self._annulus_snr_label,
+            annulus_min,
+            "min basis to annulus coupling snr",
+            x,
+        )
+
+    def _place_snr_line(self, line, label, value, text, x):
+        if value is None:
+            line.setVisible(False)
+            label.setText("")
+            return
+        line.setPos(float(value))
+        line.setVisible(self._show_right)
+        label.setText(f"{text} {float(value):.3g}")
+        label.setVisible(self._show_right)
+        if x is None or len(x) == 0:
+            xpos = 0.0
+        else:
+            xpos = 0.5 * (float(x[0]) + float(x[-1]))
+        label.setPos(xpos, float(value))
+
+    def _toggle_left(self, checked: bool):
+        self._show_left = bool(checked)
+        for curve in (self._dumping, self._core, self._annulus):
+            curve.setVisible(self._show_left)
+
+    def _toggle_right(self, checked: bool):
+        self._show_right = bool(checked)
+        for item in (
+            self._snr,
+            self._basis_annulus_snr,
+            self._core_snr_line,
+            self._annulus_snr_line,
+            self._core_snr_label,
+            self._annulus_snr_label,
+        ):
+            item.setVisible(self._show_right)
+
+    def _place_axis_boxes(self, *_args):
+        view = self._power.getViewBox()
+        rect = view.sceneBoundingRect()
+        if rect.width() < 1 or rect.height() < 1:
+            return
+        origin = self._power.plotItem.mapFromScene(rect.bottomLeft())
+        height = self._axis_proxy.size().height()
+        self._axis_proxy.setPos(origin.x() + 8, origin.y() - height - 8)
 
     def _place_failures_box(self, *_args):
         view = self._goal.getViewBox()
@@ -424,6 +523,10 @@ class ImagePane(QWidget):
         self._core_text = pg.TextItem(color=(80, 200, 120), anchor=(1.0, 0.5))
         self._forbidden_text = pg.TextItem(color=(220, 60, 60), anchor=(0.5, 0.0))
         self._spectral_text = pg.TextItem(color=(180, 180, 180), anchor=(0.0, 1.0))
+        purple = (186, 104, 255)
+        self._core_power = pg.TextItem(color=purple, anchor=(0.5, 0.5))
+        self._annulus_power = pg.TextItem(color=purple, anchor=(0.5, 0.5))
+        self._dump_power = pg.TextItem(color=purple, anchor=(0.0, 0.0))
         for item in (
             self._spectral,
             self._spectral_text,
@@ -431,6 +534,9 @@ class ImagePane(QWidget):
             self._forbidden,
             self._core_text,
             self._forbidden_text,
+            self._core_power,
+            self._annulus_power,
+            self._dump_power,
         ):
             self._plot.addItem(item)
         self._host = _SquarePlotHost(self._plot)
@@ -473,9 +579,32 @@ class ImagePane(QWidget):
         self._spectral_text.setText(f"max spectral ± {spectral:.3g} um")
         self._spectral_text.setPos(spectral, spectral)
 
+    def set_power_labels(self, core, annulus, dump, core_radius, forbidden_radius):
+        """Core percent at the center, annulus in the ring, dumping at the top-left of the view."""
+        if core is None:
+            for item in (self._core_power, self._annulus_power, self._dump_power):
+                item.setText("")
+            return
+        core_radius = float(core_radius)
+        forbidden_radius = float(forbidden_radius)
+        self._core_power.setText(f"core {core:.1f}%")
+        self._core_power.setPos(0.0, 0.0)
+        self._annulus_power.setText(f"annulus {annulus:.1f}%")
+        self._annulus_power.setPos(0.0, 0.5 * (core_radius + forbidden_radius))
+        self._dump_power.setText(f"dump {dump:.1f}%")
+        self._place_dump()
+
     def set_range(self, limit):
         self._plot.enableAutoRange(False)
         self._host.set_limit(limit)
+        self._place_dump()
+
+    def _place_dump(self):
+        limit = self._host._limit
+        if limit is None:
+            return
+        limit = float(limit)
+        self._dump_power.setPos(-limit, limit)
 
 
 class MaskViewport(QWidget):
@@ -555,6 +684,7 @@ class MaskViewport(QWidget):
         engine = self._engine
         if engine is None or not hasattr(engine, "phase_masks") or len(engine.phase_masks) == 0:
             self._index.setText("No masks")
+            self._intensity.set_power_labels(None, None, None, 0.0, 0.0)
             return
         index = int(index)
         self._index.setText(f"Mask {index} / {len(engine.phase_masks) - 1}")
@@ -577,6 +707,8 @@ class MaskViewport(QWidget):
         core = float(properties["core_radius_um"])
         forbidden = float(properties["forbidden_radius_um"])
         spectral = float(properties["max_spectral_distance_um"])
+        core_percent, annulus_percent, dump_percent = _power_percents(engine, index)
+        self._intensity.set_power_labels(core_percent, annulus_percent, dump_percent, core, forbidden)
         for pane in (self._fibre, self._intensity):
             pane.set_circles(core, forbidden, spectral)
             pane.set_range(float(coords[-1]) + float(properties["pixel_size_fft_um"]))
@@ -656,6 +788,23 @@ def _rgb(field) -> np.ndarray:
     if field.size == 0 or np.max(np.abs(field)) == 0:
         return np.zeros(field.shape + (3,), dtype=np.uint8)
     return np.clip(complexToRGB(field) * 255.0, 0, 255).astype(np.uint8)
+
+
+def _power_percents(engine, index: int):
+    """Core, annulus, and dumping as percents of the normalized fibre field."""
+    values = []
+    for name in ("core_field", "annulus_field", "dumping_field"):
+        column = getattr(engine, name, None)
+        if column is None or index >= len(column):
+            values.append(0.0)
+            continue
+        values.append(float(column[index]) * 100.0)
+    return values
+
+
+def _clip_snr(values):
+    """Values at or below 40 dB are unchanged. Only a larger SNR is drawn at 40."""
+    return np.minimum(np.asarray(values, dtype=float), 40.0)
 
 
 def _sample_style(color, name):

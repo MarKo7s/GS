@@ -9,7 +9,8 @@ GPU Gerchberg–Saxton phase-mask generation for multimode fibre injection / SLM
 ```
 gs/
 ├── pyGS.py              unified GS engine
-├── logger/              run log under %PROGRAMDATA%\\LAB\\Algorithm\\GS\\logger
+├── config/              appSettings.json (ProgramData logger + library roots)
+├── logger/              run log under %PROGRAMDATA%\\LAB\\algorithms\\GS\\logger
 ├── toolbox/             optical_setup, GS_mask_setup, planes, filters, modes, memory
 ├── ui/                  optional PySide6 GSWidget (`pip install gs[gui]`)
 ├── legacy/              pyPhasemasks and modemasks (regression tests only)
@@ -22,7 +23,7 @@ gs/
 ## ModeLab dependency stack
 
 ```
-fibremodes@v1.1.1  (+ cupy-cuda13x via [gpu])
+fibremodes@v1.6.0  (+ cupy-cuda13x via [gpu])
         ↑
       gs@v1.2.0
 ```
@@ -71,22 +72,22 @@ After `run`, read `phase_masks` with shape `(n_masks, masksize, masksize)` in ra
 
 `mask_passed` is a bit mask. Bit 0 (value 1) means the overlap goal was missed, bit 1 (value 2) means the coupling SNR was short, and bit 2 (value 4) means the overlap gradient turned negative. `0` means all three passed. `7` means all three failed.
 
-Every run appends to `%PROGRAMDATA%\LAB\Algorithm\GS\logger\gs.log`, whether or not `verbose` is set. The file starts each run with the engine properties. A mask that does not pass is logged as a warning. `verbose=True` still prints the same lines to the console.
+Every run appends to `%PROGRAMDATA%\LAB\algorithms\GS\logger\gs.log` (from `config/appSettings.json`), whether or not `verbose` is set. The file starts each run with the engine properties. A mask that does not pass is logged as a warning. `verbose=True` still prints the same lines to the console.
 
 ### Saving a library
 
-`engine.save()` writes `settings.json` and `masks.npz` into one folder. The same settings always use the same folder name, so a later save overwrites that library. When `folder` is omitted, fibre-mode libraries go to `%PROGRAMDATA%\LAB\Algorithm\GS\modes_lib\` and field libraries go to `%PROGRAMDATA%\LAB\Algorithm\GS\field_lib\`. Pass `label` to prefix the folder, for example `label="double_clad"`.
+`engine.save()` writes `settings.json` and `masks.npz` into one folder. The same settings always use the same folder name, so a later save overwrites that library. When `folder` is omitted, fibre-mode libraries go to `%PROGRAMDATA%\LAB\algorithms\GS\modes_lib\` and field libraries go to `%PROGRAMDATA%\LAB\algorithms\GS\field_lib\` (same `appSettings.json`). Pass `label` to prefix the folder, for example `label="double_clad"`.
 
 ```python
 from gs import GS, load_masks, settings_from_json
 
 run_folder = library.save(label="double_clad")
-optical, mask, engine_mode, options = settings_from_json(run_folder)
-engine = GS(optical, mask, engine_mode, **options)
+optical, mask, mmf, engine_mode, options = settings_from_json(run_folder)
+engine = GS(optical, mask, mmf, engine_mode, **options)
 masks = load_masks(run_folder)["phase_masks"]
 ```
 
-A custom basis is recorded as `mode_basis: "custom"` plus the label. The mode stack itself is not saved; pass it again with `set_mode_basis` when regenerating.
+`mmf_setup` in `settings.json` is the third constructor argument. An analytical run stores `basis_type`, `MMF_mfd`, `MMF_diameter`, and `MMF_mode_groups`. A numerical run stores `solver`, `fiber_type`, and the fibre profile's `get_init_properties()` dict, including `None` for an aperture or index that was not passed. A custom basis is recorded as `basis_type: "custom"`. The mode stack itself is not saved; pass it again with `set_mode_basis` when regenerating.
 
 `legacy/pyPhasemasks.py` and `legacy/modemasks.py` stay in the tree so regression tests can still call the old generators. New work uses `pyGS`.
 
@@ -225,7 +226,7 @@ from gs.toolbox.setup import optical_setup, GS_mask_setup
 pip install "gs @ git+https://github.com/MarKo7s/GS.git@v1.2.0"
 ```
 
-That resolves the pinned `fibremodes[gpu] @ …@v1.1.1` (and CuPy via that extra).
+The pin in this tree is `fibremodes[gpu] @ …@v1.6.0` (and CuPy via that extra). The published tag `v1.2.0` still installs `fibremodes` v1.1.1.
 
 Other packages can depend on the same pin in `pyproject.toml`:
 

@@ -37,7 +37,7 @@ def _left_edge_radius_px(offsets):
 
 
 class GS:
-    def __init__(self, opticalsetup: optical_setup, masksetup: GS_mask_setup, engine_mode: str = 'fields', **options ):
+    def __init__(self, opticalsetup: optical_setup, masksetup: GS_mask_setup, mmfSetup: mode_basis_setup, engine_mode: str = 'fields', **options ):
         if engine_mode not in GS_ENGINE_MODE:
             raise ValueError(f"Unsupported engine mode: {engine_mode}")
         self.engine_mode = engine_mode
@@ -45,6 +45,7 @@ class GS:
 
         self.opticalsetup = opticalsetup
         self.masksetup = masksetup
+        self.mmfSetup = mmfSetup
 
         #! Calculate the SLM plane, K-space plane, Illumination, Modes and Filters.
         #All this is cpu bases for now
@@ -56,13 +57,13 @@ class GS:
         self.illumination = illumination(opticalsetup, self.slmplane)
         
         # Calculate the Filters. This need to be re-calculate if slmplane or kspaceplane changes.
-        self.filters = filters(self.slmplane, opticalsetup, self.kspaceplane,
+        self.filters = filters(self.slmplane, mmfSetup, self.kspaceplane,
                          filtering_factor = self.masksetup.filtering_factor,
                          filtering_mask_radius_factor = self.masksetup.filtering_mask_radius_factor)
         #Calculate the Modes. This need to be re-calculate if slmplane or kspaceplane changes.
-        self.modes = modes(opticalsetup, self.slmplane, self.kspaceplane)
+        self.modes = modes(mmfSetup, self.slmplane, self.kspaceplane)
 
-        _selected_basis = self.opticalsetup.mode_basis #what user provided
+        _selected_basis =  mmfSetup.settings.mode_basis # LG , HG , custom -- if numerical None, from here it acts as if was HG
 
         self._options = options
         self._engine_mode = engine_mode
@@ -154,7 +155,7 @@ class GS:
         #* Downscaling factor reduce the high frequencies, this is good but we need to still be able to 
         #* scatter power outside the core (R0). Do not allow to downscale such as the max spectral distance is greater
         #* than the forbiden area radius.
-        _forbiden_area_radius_um = self.opticalsetup.MMF_diameter/2 * self.masksetup.filtering_mask_radius_factor
+        _forbiden_area_radius_um = self.mmfSetup.settings.MMF_diameter/2 * self.masksetup.filtering_mask_radius_factor
         if _forbiden_area_radius_um > self.kspaceplane.max_spectral_distance_um:
             raise ValueError(f"Forbiden area radius {_forbiden_area_radius_um} is greater than the max spectral distance {self.kspaceplane.max_spectral_distance_um}")
             
@@ -169,7 +170,7 @@ class GS:
         R_CORE = self.filters.R_core
         GAUSSIAN_FILTER = self.filters.gaussianFilter
         #! What to do depending on the engine and selected modes basis
-        _selected_mode_basis = self.opticalsetup.mode_basis #what user provided
+        _selected_mode_basis = self.mmfSetup.settings.mode_basis #what user provided
 
         if _selected_mode_basis == 'LG':
             if self._engine_mode == 'fields':
@@ -266,8 +267,11 @@ class GS:
         # Bits, high to low: gradient fail, SNR fail, overlap fail. 0 passed, 7 all three failed.
         self.mask_passed =  np.zeros(numer_masks, dtype=np.uint8)
         self.basis_coupling_snr = np.zeros(numer_masks, dtype=np.float32)
+        self.core_to_annulus_snr = np.zeros(numer_masks, dtype=np.float32)
+        self.annulus_to_basis_snr = np.zeros(numer_masks, dtype=np.float32)
         self.dumping_field = np.zeros(numer_masks, dtype=np.float32)
         self.core_field = np.zeros(numer_masks, dtype=np.float32)
+        self.annulus_field = np.zeros(numer_masks, dtype=np.float32)
         self.leaked_power = np.zeros(numer_masks, dtype=np.float32)
 
         #! Gather the information regarding the resampling of the mask
@@ -357,7 +361,8 @@ class GS:
             'minium_efficiency': _minium_efficiency,
             'convergence_check_interval': self.masksetup.convergence_check_interval,
             'pattern_sequence_scan': _pattern_sequence_scan,
-            'min_coupling_SNR_dB': self.masksetup.min_coupling_SNR_dB,
+            'min_core_coupling_SNR_dB': self.masksetup.min_core_coupling_SNR_dB,
+            'min_annulus_coupling_SNR_dB': self.masksetup.min_annulus_coupling_SNR_dB,
         }
 
     def _print_run_summary(self, num_masks: int, mask_idx, t0: float, verbose: bool):
@@ -375,6 +380,7 @@ class GS:
         optical = self.opticalsetup
         mask = self.masksetup
         slm = self.slmplane
+        mmfSetup = self.mmfSetup
         downscale = mask.downscale
         useful = int(optical.masksize) // int(downscale)
         samples = int(slm.SLM_PLANE_N)
@@ -385,9 +391,18 @@ class GS:
         if memory is not None and "MODES_ARRAY_1D" in memory:
             number_of_modes = int(memory.get("MODES_ARRAY_1D").shape[0])
         waist = self.illumination._calculated_W0
+
+        basis = self.mmfSetup.settings.mode_basis
+        method = self.mmfSetup.method
+        solver = getattr(self.mmfSetup.settings, "solver", None)
+        fiber = getattr(self.mmfSetup.settings, "fiber_type", None)
+
         properties = {
             "engine_mode": self.engine_mode,
-            "mode_basis": optical.mode_basis,
+            "method": method,
+            "mode_basis": basis,
+            "solver": solver,
+            "fiber_type": fiber,
             "gs_ready": bool(self._GS_ready),
             "maskcount": getattr(self, "maskcount", None),
             "number_of_modes": number_of_modes,
@@ -403,9 +418,9 @@ class GS:
             "max_spectral_distance_um": float(self.kspaceplane.max_spectral_distance_um),
             "beam_waist_slm_um": None if waist is None else float(waist),
             "beam_waist_mode": self.illumination.mode,
-            "core_diameter_um": float(optical.MMF_diameter),
-            "core_radius_um": float(optical.MMF_diameter) / 2,
-            "forbidden_radius_um": float(mask.filtering_mask_radius_factor) * float(optical.MMF_diameter) / 2,
+            "core_diameter_um": float(mmfSetup.settings.MMF_diameter),
+            "core_radius_um": float(mmfSetup.settings.MMF_diameter) / 2,
+            "forbidden_radius_um": float(mask.filtering_mask_radius_factor) * float(mmfSetup.settings.MMF_diameter) / 2,
             "pupil_radius_um": float(optical.pupil_um) / 2.0,
         }
         if not hasattr(self, "_setup_feasible"):
@@ -444,9 +459,11 @@ class GS:
         targetField_2D, num_masks, ctx = self._prepare_run(inpucoefs)
 
         #pattern idx could be from lets say 100 to 120 but it will index in the range of 0 to 20 (that is mask_idx)
-        mask_idx = 0 
+        mask_idx = 0
+        self.mask_progress = (0, int(num_masks))
 
         for iter_idx, pattern_idx in enumerate(ctx['pattern_sequence_scan']):
+            self.mask_progress = (iter_idx + 1, int(num_masks))
             _results = self._single_masks_GS_loop(
                 targetField_2D[pattern_idx, ...],
                 self._masks_rescaling_properties,
@@ -458,7 +475,8 @@ class GS:
                 filtering=ctx['filtering'],
                 downscale=ctx['downscaling'],
                 mask_idx = iter_idx,
-                min_coupling_SNR_dB=ctx['min_coupling_SNR_dB'],
+                min_core_coupling_SNR_dB=ctx['min_core_coupling_SNR_dB'],
+                min_annulus_coupling_SNR_dB=ctx['min_annulus_coupling_SNR_dB'],
                 verbose=verbose,
             )
 
@@ -495,8 +513,11 @@ class GS:
         self.efficiency_history[i] = cp.asnumpy(slot['efficiency_history'])
         self.mask_passed[i] = slot['passed']
         self.basis_coupling_snr[i] = slot['basis_coupling_snr']
+        self.core_to_annulus_snr[i] = slot['core_to_annulus_snr']
+        self.annulus_to_basis_snr[i] = slot['annulus_to_basis_snr']
         self.dumping_field[i] = slot['dumping_field']
         self.core_field[i] = slot['core_field']
+        self.annulus_field[i] = slot['annulus_field']
         self.leaked_power[i] = slot['leaked_power']
         return i + 1
 
@@ -510,7 +531,8 @@ class GS:
                             target_field_coefs_gpu: cp.ndarray | None = None, 
                             metric:str = 'overlap', goal:float = 0.99, max_iterations: int = 80,
                             minium_efficiency: float = 0.1,
-                            min_coupling_SNR_dB: float = 20,
+                            min_core_coupling_SNR_dB: float = 20,
+                            min_annulus_coupling_SNR_dB: float = 15,
                             convergence_check_interval: int = 1, filtering: bool = False, 
                             downscale:bool = False,
                             mask_idx:int = 0,
@@ -520,7 +542,7 @@ class GS:
         target_at_slm = cp.fft.fftshift(cp.fft.ifft2(cp.fft.fftshift(target_field)))
         A = normalize_field(target_at_slm, power_field(target_at_slm))
         B = self.gpu_memory.get('ILLUMINATION')
-        R0 = self.gpu_memory.get('R0')
+        R0 = self.gpu_memory.get('R0') #Region of interest (core + cladding + annulus)
         R_CORE = self.gpu_memory.get('R_CORE')
         GAUSSIAN_FILTER = self.gpu_memory.get('GAUSSIAN_FILTER')
         MODES_ARRAY_1D_HERMITIAN = self.gpu_memory.get('MODES_ARRAY_1D_HERMITIAN')
@@ -530,7 +552,8 @@ class GS:
             target_field_coefs_gpu = cp.matmul(target_field.flatten().astype(cp.complex64), MODES_ARRAY_1D_HERMITIAN)
 
         w = 1 #scatter power weight
-        R1 = cp.negative(R0) + 1
+        R1 = cp.negative(R0) + 1 #Non-Care Region
+        R_ANNULUS = R0 - R_CORE #Annulus Region - Area Contaning cladding modes and beyond before non-care region
 
         _convergence = cp.zeros(max_iterations, dtype=cp.float32)
         _efficiency = cp.zeros(max_iterations, dtype=cp.float32)
@@ -539,7 +562,7 @@ class GS:
         _convergence_cnt = max(1, int(convergence_check_interval))
 
         _gradient_threshold = -0.001 #if gradient start becoming negative, stop the GS loop
-        _gradient_security_stop_overlap_margin = 0.01
+        _gradient_security_stop_overlap_margin = 0.01 # 1%
         _field_backup = complex_field(B, A)
         C = _field_backup
         #! GS loop
@@ -566,32 +589,48 @@ class GS:
             elif metric == 'crosstalk':
                 ...
 
-
+            #Overlap check:
             _convergence[i] = goal_check #keep track of the goal evolution check
             _goal_gradient = goal_check - _goal_gpu_previous
             _goal_gpu_previous = goal_check
             _efficiency[i] = power_field(D_core_coefs) #keep track of the efficiency evolution.
-            # Spatial core power (not modal efficiency) — stop if injection drops too low
-            _core_power = power_field(D * R_CORE)
-            _core_power_too_low = bool((_core_power <= minium_efficiency).get())
-            # Only stop by graddient if we were close to the goal by a margin, otherwise keep pushing
+            
+            # Gradient overlap Check: Only stop by graddient if we were close to the goal by a margin, otherwise keep pushing
             _close_to_goal = bool((goal_check > (_goal_gpu - _gradient_security_stop_overlap_margin)).get())
             _negative_convergence_gradient = (bool((_goal_gradient < _gradient_threshold).get()) and _close_to_goal)
 
-            #* Leakage is the total power in the core - power coupled into the basis.
-            #* In theory we want all core coupled into the basis so all power is transmitted into the fiber.
-            #* It could be that there is remaining power in the core that cannot be coupled into the basis.
-            #* That is ok, the problem is that the basis is not 100% right then it could be transmited decomposed
-            #* In the real modes we are not tracking hence creating some speakled at the top of the field.
-            #* We then we want to minimized this.
-            _leakage = _core_power - _efficiency[i] #Total power in the core - power coupled into the basis (aka modes)
-            _leakage = cp.maximum(_core_power - _efficiency[i], 1e-8) # Avoid division by zero
-            _basis_coupling_SNR =  10 * cp.log10(_efficiency[i] / _leakage) # Signal to noise ratio of the basis coupling
-            #print(i, 'Basis to Core power SNR', _basis_coupling_SNR)
-            target_coupling_SNR =  min_coupling_SNR_dB #dB
-   
+            # Power Distrution:
+            _core_field = D * R_CORE
+            _annulus_field = D * R_ANNULUS
+            _care_region_field = D * R0
+            _core_power = power_field(_core_field) #total power of D is 1. Mask only the core.
+            _annulus_power = power_field(_annulus_field)
+            _care_region_power = power_field(_care_region_field) #Included power coupled into the basis and uncontrolled power
+
+            _annulus_field_1D = cp.reshape(_annulus_field, -1).astype(cp.complex64)
+            annulus_coefs = cp.matmul(_annulus_field_1D, MODES_ARRAY_1D_HERMITIAN)
+            _cladding_modes_power = power_field(annulus_coefs) #amount of the power in the modes that belong to the annulus
+            #! 3-SNR metrics
+            #! Core power to basis coupling SNR
+            _core_leaked_power = _core_power - _efficiency[i] - _cladding_modes_power
+            _core_leaked_power = cp.maximum(_core_leaked_power, 1e-8) # Avoid division by zero
+            _core_to_basis_SNR =  10 * cp.log10(_efficiency[i] / _core_leaked_power) # Signal to noise ratio of the basis coupling
+            #! Power delivered into the core vs power in the annulus
+            _annulus_leaked_power = _annulus_power - _cladding_modes_power # Power in the annulus that does not below to the target (because the cladding modes)
+            _annulus_leaked_power = cp.maximum(_annulus_leaked_power, 1e-8) # Avoid division by zero
+            _core_to_annulus_SNR = 10 * cp.log10(_core_power / _annulus_leaked_power) # Signal to noise ratio of the core to annulus coupling
+            #! Power delivered into the allowed regions vs power that couple into the basis
+            _annulus_to_basis_coupling_SNR = 10 * cp.log10(_efficiency[i] / (_care_region_power-_efficiency[i])) # SNR of the amount of power in the care region that was coupled into the basis
+            
+           
+            #! Safety stops checks:
+            target_core_coupling_SNR =  min_core_coupling_SNR_dB #dB
+            _core_power_too_low = bool((_core_power <= minium_efficiency).get())
+            target_annulus_coupling_SNR = min_annulus_coupling_SNR_dB #dB
+
+
             if i % _convergence_cnt == 0 or i == max_iterations - 1 or _core_power_too_low or _negative_convergence_gradient:
-                _did_it_converged = (goal_check >= _goal_gpu) & (_basis_coupling_SNR >= target_coupling_SNR)
+                _did_it_converged = (goal_check >= _goal_gpu) & (_core_to_basis_SNR >= target_core_coupling_SNR) & (_annulus_to_basis_coupling_SNR >= target_annulus_coupling_SNR)
 
                 if _did_it_converged.get() or i == max_iterations - 1 or _core_power_too_low or _negative_convergence_gradient:
                     
@@ -603,41 +642,38 @@ class GS:
                     efficiency = _efficiency[i] #How much power of the total field across cladding + core ended making it into the basis
                     iteration_convergence = i
 
-
-                    #! Check the power distribution
-                    _dumping_field = power_field(D * R1)
-                    _core_field = _core_power
-                    _allowed_region_field = power_field(D * R0)
-                    _power_delivered_inbetween_region = power_field(D * (R0 - R_CORE)) # Power in between core and dumping region
-                    _uncontrolled_field_power = _allowed_region_field - efficiency # Total uncrontrol power in the allowed region
-                    _leaked_power = _core_field - efficiency # Uncontrolled power in the core
+                    #! Calculate the last metric of the power distrubution
+                    _non_care_region_field = D * R1
+                    _dumping_region_power = power_field(_non_care_region_field)
+ 
                     _passed = self._did_it_passed(
                         bool((goal_check >= _goal_gpu).get()),
-                        bool((_basis_coupling_SNR >= target_coupling_SNR).get()),
-                        not _negative_convergence_gradient,
+                        bool((_core_to_basis_SNR >= target_core_coupling_SNR).get()),
+                        bool((_annulus_to_basis_coupling_SNR >= target_annulus_coupling_SNR).get()),
                     )
-                    basis_coupling_snr = _as_float(_basis_coupling_SNR)
-                    dumping_field = _as_float(_dumping_field)
-                    core_field = _as_float(_core_field)
-                    leaked_power = _as_float(_leaked_power)
+                    core_to_basis_coupling_snr = _as_float(_core_to_basis_SNR)
+                    core_to_annulus_snr = _as_float(_core_to_annulus_SNR)
+                    annulus_to_basis_snr = _as_float(_annulus_to_basis_coupling_SNR)
+                    dumping_power = _as_float(_dumping_region_power)
+                    core_power = _as_float(_core_power)
+                    annulus_power = _as_float(_annulus_power) #without what was couple in the basis
+                    cored_leaked_power = _as_float(_core_leaked_power)
 
                     message = (
-                        f'- {mask_idx} --> Iteration {i} - Efficiency {efficiency:.3f} - Goal check {goal_check:.3f} - Basis to Core power SNR {_basis_coupling_SNR:.2f} dB \n'
-                        f'    | Dumping field (%) {_dumping_field * 100:.2f} - Core field (%) {_core_field * 100:.2f} - Uncontrolled leaked power in the core (%) {_leaked_power * 100:.4f}\n'
+                        f'- {mask_idx} --> Iteration {i} - Efficiency {efficiency:.3f} - Goal check {goal_check:.3f} - Passed {_passed} \n'
+                        f'    | Basis to Core power SNR {_core_to_basis_SNR:.2f} dB - Core to Annulus SNR {_core_to_annulus_SNR:.2f} dB - Coupling SNR {_annulus_to_basis_coupling_SNR:.2f} dB\n'
+                        f'    | Dumping field (%) {_dumping_region_power * 100:.2f} - Annulus (%) {_annulus_power * 100:.2f} - Core field (%) {_core_power * 100:.2f} \n'
+                        f'    | Uncontrolled leaked power in the core (%) {_core_leaked_power * 100:.4f} - Guided Cladding mode power (%) {_cladding_modes_power * 100:.4f}\n'
                         f'    | Goal gradient {_goal_gradient:.4f} - Gradient threshold {_gradient_threshold:.4f}'
                         f'\n ------------------------------------------------'
                     )
                     log_mask_result(message, _passed)
+
                     if verbose:
                         print(message)
 
-                    # plot(abs(cp.asnumpy(D_core_coefs))**2)
-                    # fig, ax = subplots(1,2, figsize = (10, 5))
-                    # ax[0].imshow(abs(cp.asnumpy(D[D.shape[0]//2 - 50: D.shape[0]//2 + 50, D.shape[1]//2 - 50: D.shape[1]//2 + 50])**2))
-                    # ax[1].imshow(abs(cp.asnumpy(target_field[D.shape[0]//2 - 50: D.shape[0]//2 + 50, D.shape[1]//2 - 50: D.shape[1]//2 + 50]))**2)
-
-
                     break
+
 
             #Control the ampount of power delivered to the fiber or to the clading:
             #w parameter controls how much light goes to the core and how much goes to the cladding
@@ -693,25 +729,28 @@ class GS:
                 'iteration_convergence': iteration_convergence,
                 'efficiency_history': _efficiency,
                 'passed': _passed,
-                'basis_coupling_snr': basis_coupling_snr,
-                'dumping_field': dumping_field,
-                'core_field': core_field,
-                'leaked_power': leaked_power,
+                'basis_coupling_snr': core_to_basis_coupling_snr,
+                'core_to_annulus_snr': core_to_annulus_snr,
+                'annulus_to_basis_snr': annulus_to_basis_snr,
+                'dumping_field': dumping_power,
+                'core_field': core_power,
+                'annulus_field': annulus_power,
+                'leaked_power': cored_leaked_power,
             }
 
 
-    # mask_passed bits, high to low: gradient fail, SNR fail, overlap fail.
+    # mask_passed bits, high to low: basis/annulus fail, core/basis fail, overlap fail.
     #   000 -> 0  passed
     #   001 -> 1  overlap
-    #   010 -> 2  SNR
-    #   011 -> 3  overlap + SNR
-    #   100 -> 4  gradient
-    #   101 -> 5  gradient + overlap
-    #   110 -> 6  gradient + SNR
+    #   010 -> 2  core/basis SNR
+    #   011 -> 3  overlap + core/basis
+    #   100 -> 4  basis/annulus SNR
+    #   101 -> 5  overlap + basis/annulus
+    #   110 -> 6  both SNR
     #   111 -> 7  all three
     @staticmethod
-    def _did_it_passed(overlapPASS: bool, SNRPASS: bool, gradientPASS: bool):
-        bits = f"{int(not gradientPASS)}{int(not SNRPASS)}{int(not overlapPASS)}"
+    def _did_it_passed(overlapPASS: bool, core_snr_PASS: bool, annulus_snr_PASS: bool):
+        bits = f"{int(not annulus_snr_PASS)}{int(not core_snr_PASS)}{int(not overlapPASS)}"
         return int(bits, 2)
 
 

@@ -4,6 +4,13 @@ All notable changes to gs are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.3.0] - 2026-12-11
+
+### Changed
+
+- ProgramData roots move from `LAB\Algorithm\GS\...` to `LAB\algorithms\GS\...`, driven by `config/appSettings.json` (`logger` and `library` subdirs).
+- `fibremodes` pin moves to `v1.6.0`.
+
 ## [1.2.0] - 2026-10-22
 
 ### Added
